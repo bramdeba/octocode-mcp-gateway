@@ -45,10 +45,12 @@ cp .deploy.env.example .deploy.wallyai.env   # one env file per target — fill 
 ./deploy.sh wallyai deploy                   # first-time deploy (placeholder auth values)
 # ... configure WorkOS AuthKit (RUNBOOK.md Phase 6) ...
 ./deploy.sh wallyai redeploy https://your-app.authkit.app https://octocode-mcp-xxxx.a.run.app
+# ... connect the repo to a Cloud Build trigger (RUNBOOK.md Phase 9) ...
 ```
 
-First-time setup (GCP project, GitHub PAT, secret, WorkOS) is covered step by
-step in `RUNBOOK.md` — once per target.
+First-time setup (GCP project, GitHub PAT, secret, WorkOS, Cloud Build trigger)
+is covered step by step in `RUNBOOK.md` — once per target. After that, merging
+to `main` deploys to every target (see [Continuous deployment](#continuous-deployment)).
 
 `.deploy.<target>.env` fields:
 
@@ -78,9 +80,39 @@ step in `RUNBOOK.md` — once per target.
 
 ---
 
+## Continuous deployment
+
+Each target project has a Cloud Build trigger linked to this GitHub repo. On
+every push to `main` it runs [`cloudbuild.yaml`](cloudbuild.yaml), which:
+
+1. builds the `Dockerfile`,
+2. smoke-tests the image (`scripts/smoke-test.mjs` opens a real MCP session and
+   lists the tools, which catches an octocode-mcp that crashes on startup),
+3. pushes it to the target's Artifact Registry repo (`mcp`), tagged with the
+   commit SHA,
+4. updates the existing Cloud Run service to the new image and sends all
+   traffic to it, and
+5. only then tags the image `latest`.
+
+Only the image changes: env vars, the `GITHUB_TOKEN` secret, and the runtime
+service account stay as configured on the service, so per-target config never
+lives in the repo. The deploy step also re-applies the single-instance flags
+(`--session-affinity --min-instances=1 --max-instances=1 --timeout=3600`).
+
+The defaults in `cloudbuild.yaml` (`europe-west1`, service `octocode-mcp`, repo
+`mcp`) match both targets; a trigger for a different setup overrides
+`_DEPLOY_REGION`, `_SERVICE_NAME`, or `_REPO`. The trigger only updates an
+existing service, so the first deploy of a new target still goes through
+`deploy.sh` (below). Setting up the trigger — in the Cloud Run console
+(**Set up continuous deployment**) or with gcloud — is RUNBOOK.md Phase 9.
+
+---
+
 ## deploy.sh
 
-All deployment operations go through `./deploy.sh <target> <command>`. Running `./deploy.sh` with no arguments lists the available targets and commands.
+`deploy.sh` covers first-time setup (`deploy`, `redeploy`), lookups (`url`),
+and manual deploys when a trigger isn't set up or you need to deploy outside
+`main` (`build`, `push`). Every command takes the form `./deploy.sh <target> <command>`. Running `./deploy.sh` with no arguments lists the available targets and commands.
 
 Configuration is read from `.deploy.<target>.env` at the repo root (copy `.deploy.env.example`). The script fails with a clear error if the file is missing.
 
@@ -114,7 +146,7 @@ revisit it when you upgrade `@octocodeai/mcp`.
 
 ### `push`
 
-Deploys a new image without touching env vars or other config. Use this for all updates after the initial setup.
+Deploys a new image without touching env vars or other config. With a Cloud Build trigger set up, merging to `main` does this for you; use `push` as a manual fallback.
 
 ```bash
 ./deploy.sh wallyai build && ./deploy.sh wallyai push
@@ -245,6 +277,6 @@ To set optional octocode vars, use `gcloud run services update ... --update-env-
 (the gateway forwards them to the child).
 
 > **Single instance required.** Supergateway keeps streamable-HTTP session state
-> in memory per instance, so `deploy.sh` pins the service with
+> in memory per instance, so `deploy.sh` and `cloudbuild.yaml` pin the service with
 > `--session-affinity --min-instances=1 --max-instances=1` (which also avoids
 > cold-start child-spawn latency). Keep it that way.

@@ -59,9 +59,9 @@ account (`mcp-runtime@<project>.iam.gserviceaccount.com`), WorkOS AuthKit
 environment (a different `AUTHKIT_DOMAIN` per target), and Cloud Run service
 URL. Nothing is shared between them.
 
-**Phases 1–8 below must be done once per target** — each project needs its own
-secret, service-account binding, image build, deploy, WorkOS environment, and
-`MCP_WORKOS_CLIENT_ID`.
+**Phases 1–9 below must be done once per target** — each project needs its own
+secret, service-account binding, image build, deploy, WorkOS environment,
+`MCP_WORKOS_CLIENT_ID`, and Cloud Build trigger.
 
 Current state:
 
@@ -84,7 +84,7 @@ You need:
   user with access to the repos you want researchable.
 - A WorkOS account (free): https://dashboard.workos.com
 - The gateway code in this folder (`server.js`, `package.json`, `Dockerfile`,
-  `.dockerignore`, `deploy.sh`).
+  `.dockerignore`, `deploy.sh`, `cloudbuild.yaml`).
 
 Pick a target and configure its `.deploy.<target>.env` once; every phase below
 reads from it. Set `TARGET` and source the env file at the start of a session
@@ -361,7 +361,147 @@ express implements router param handling." You should see the `ghSearchCode` /
 
 ---
 
-## Phase 9 — Operations
+## Phase 9 — Continuous deployment from GitHub
+
+After Phases 1–8, connect the repo to Cloud Build so every push to `main`
+builds the image and rolls it out — no more `./deploy.sh build && push` by
+hand. Do this once per target: each project gets its own trigger, and both
+deploy the same commit.
+
+The trigger runs `cloudbuild.yaml` at the repo root, which:
+
+1. builds the `Dockerfile`,
+2. runs `scripts/smoke-test.mjs` against the built image: it opens a real MCP
+   session and lists the tools, which catches an octocode-mcp that crashes on
+   startup (the Cloud Run port check alone does not, since supergateway only
+   starts octocode when a session begins),
+3. pushes the image to `$IMAGE:<commit-sha>` (this target's `mcp` repo),
+4. runs `gcloud run services update` with only the new image (plus the
+   single-instance flags from Phase 5), and sends all traffic to the new
+   revision, and
+5. only then tags it `$IMAGE:latest`, so `./deploy.sh push` never picks up an
+   image that failed to roll out.
+
+If a step fails, the steps after it don't run. What is serving then depends
+on where it failed:
+
+- **Build, smoke test, or push failed:** nothing was deployed; the current
+  revision keeps serving.
+- **Deploy (`services update`) failed:** if the new revision never became
+  ready, traffic stays on the current one.
+- **Traffic routing or the final `:latest` push failed:** the service was
+  already updated, and Cloud Run does not roll that back. The new revision
+  may be serving (or receive no traffic, if traffic was pinned). Check
+  Cloud Run → `octocode-mcp` → **Revisions** to see which revision gets
+  traffic, then re-run the trigger or fix it by hand (see "Roll back" in
+  Phase 10).
+
+Env vars (`AUTHKIT_DOMAIN`, `MCP_RESOURCE_URL`, `MCP_WORKOS_CLIENT_ID`), the
+`GITHUB_TOKEN` secret, and the runtime service account are left as they are,
+so per-target config stays on the service and nothing secret goes in the repo.
+The step updates an existing service and never creates one, so finish Phases
+5–7 before the first trigger run.
+
+`cloudbuild.yaml` defaults to region `europe-west1`, service `octocode-mcp`,
+and repo `mcp`, which match both targets. If a target differs, set
+`_DEPLOY_REGION`, `_SERVICE_NAME`, or `_REPO` as substitutions on its trigger.
+
+### 9a. Service account for the trigger
+
+Create a dedicated service account for the builds, with just enough access to
+push the image and deploy a revision that runs as `$RUNTIME_SA`:
+
+```bash
+export BUILD_SA="octocode-deployer@$PROJECT_ID.iam.gserviceaccount.com"
+
+gcloud iam service-accounts create octocode-deployer \
+  ${GCLOUD_ACCOUNT:+--account=$GCLOUD_ACCOUNT} \
+  --display-name="Octocode MCP Cloud Build deployer" --project="$PROJECT_ID"
+
+for role in roles/run.developer roles/logging.logWriter; do
+  gcloud projects add-iam-policy-binding "$PROJECT_ID" \
+    ${GCLOUD_ACCOUNT:+--account=$GCLOUD_ACCOUNT} \
+    --member="serviceAccount:$BUILD_SA" --role="$role" --condition=None
+done
+
+gcloud artifacts repositories add-iam-policy-binding "$REPO" \
+  ${GCLOUD_ACCOUNT:+--account=$GCLOUD_ACCOUNT} \
+  --location="$REGION" --project="$PROJECT_ID" \
+  --member="serviceAccount:$BUILD_SA" --role="roles/artifactregistry.writer"
+
+# Deploying a revision that runs as the runtime SA requires actAs on it.
+gcloud iam service-accounts add-iam-policy-binding "$RUNTIME_SA" \
+  ${GCLOUD_ACCOUNT:+--account=$GCLOUD_ACCOUNT} --project="$PROJECT_ID" \
+  --member="serviceAccount:$BUILD_SA" --role="roles/iam.serviceAccountUser"
+```
+
+### 9b. Create the trigger
+
+**Console (simplest).** Cloud Run → `octocode-mcp` → **Set up continuous
+deployment** (or **Connect repo**):
+
+1. Repository provider **GitHub** → authenticate and pick
+   `bramdeba/octocode-mcp-gateway` (first time per project: install the Google
+   Cloud Build GitHub app on the repo).
+2. Branch `^main$`. Build type: **Dockerfile**, source location `/Dockerfile`.
+3. Save. Then open the trigger it created in **Cloud Build → Triggers** and
+   change it:
+   - **Configuration** → **Cloud Build configuration file (yaml or json)**,
+     location `/cloudbuild.yaml`. The wizard's inline config would otherwise
+     push to a separate `cloud-run-source-deploy` repo and skip the
+     single-instance flags.
+   - **Service account** → `$BUILD_SA`.
+   - Leave the substitutions the wizard added (`_SERVICE_NAME`,
+     `_DEPLOY_REGION`, ...); `cloudbuild.yaml` uses the same names.
+
+**gcloud.** With the repository already linked to a Cloud Build connection in
+`$REGION` (Cloud Build → Repositories → 2nd gen; linking needs the GitHub OAuth
+flow in the console once per project):
+
+```bash
+gcloud builds triggers create github \
+  ${GCLOUD_ACCOUNT:+--account=$GCLOUD_ACCOUNT} \
+  --project="$PROJECT_ID" --region="$REGION" \
+  --name=octocode-mcp-deploy \
+  --repository="projects/$PROJECT_ID/locations/$REGION/connections/<connection>/repositories/<repo>" \
+  --branch-pattern='^main$' \
+  --build-config=cloudbuild.yaml \
+  --service-account="projects/$PROJECT_ID/serviceAccounts/$BUILD_SA"
+```
+
+### 9c. Verify
+
+Run the trigger once by hand (Cloud Build → Triggers → **Run**, or
+`gcloud builds triggers run octocode-mcp-deploy --branch=main --region="$REGION"`),
+then check the new revision is serving and auth is intact:
+
+```bash
+curl -s "$SERVICE_URL/.well-known/oauth-protected-resource" | jq   # real AuthKit domain
+curl -s -o /dev/null -w "%{http_code}\n" "$SERVICE_URL/"            # 401
+```
+
+From now on, merging to `main` deploys to every target that has a trigger.
+`./deploy.sh <target> build` / `push` still work as a manual fallback (they
+deploy the `:latest` tag).
+
+To run the smoke test locally against an image:
+
+```bash
+docker build -t octocode-smoke .
+docker run -d --name smoke -e AUTHKIT_DOMAIN=https://example.invalid \
+  -e MCP_RESOURCE_URL=http://localhost -e GITHUB_TOKEN=smoke-test octocode-smoke
+docker exec -i smoke node --input-type=module - < scripts/smoke-test.mjs
+docker rm -f smoke
+```
+
+Known limitation: builds are not serialized. If two commits are merged in
+quick succession and the older one's build finishes last, it deploys over the
+newer one. Re-run the trigger on `main` to fix it (Cloud Build → Triggers →
+**Run**).
+
+---
+
+## Phase 10 — Operations
 
 ### Rotate the GitHub PAT
 
@@ -389,11 +529,42 @@ so a rebuild deploys exactly the locked versions and never picks up a newer
 2. Run `npm install` to update `package-lock.json`.
 3. Check that the server starts locally, then commit both files.
 
-Then rebuild and deploy for each target you want updated:
+Merge to `main` (code changes the same way): each target's trigger (Phase 9)
+builds and deploys it. Follow the build in Cloud Build → History. If it
+fails, check which step failed: a failure before the deploy step leaves the
+running revision untouched, but a failure after it may not (see Phase 9).
+
+Without a trigger, deploy by hand for each target you want updated:
 
 ```bash
 ./deploy.sh "$TARGET" build && ./deploy.sh "$TARGET" push
 ```
+
+### Roll back
+
+The durable fix is to **revert the bad commit on `main`**: the trigger rebuilds,
+deploys it, and moves `:latest` back to a good image.
+
+To stop the bleeding while that runs, send traffic to the previous revision
+(Cloud Run → `octocode-mcp` → **Revisions** → **Manage traffic**, or):
+
+```bash
+gcloud run services update-traffic "$SERVICE" ${GCLOUD_ACCOUNT:+--account=$GCLOUD_ACCOUNT} \
+  --region="$REGION" --project="$PROJECT_ID" --to-revisions=<previous-revision>=100
+```
+
+This pins traffic to that revision. The next trigger run unpins it (it ends
+with `update-traffic --to-latest`). Without a trigger, unpin it yourself once
+a fixed image is deployed:
+
+```bash
+gcloud run services update-traffic "$SERVICE" ${GCLOUD_ACCOUNT:+--account=$GCLOUD_ACCOUNT} \
+  --region="$REGION" --project="$PROJECT_ID" --to-latest
+```
+
+Until the revert has gone through, don't run `./deploy.sh push` (for example
+during a PAT rotation): if the bad image was tagged `:latest`, `push` deploys
+it again.
 
 ### Logs
 

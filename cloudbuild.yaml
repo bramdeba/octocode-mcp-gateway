@@ -1,0 +1,102 @@
+# Continuous deployment: build the image, push it to Artifact Registry, and roll
+# it out to the existing Cloud Run service. Run by a Cloud Build trigger on
+# pushes to main, once per deployment target (see RUNBOOK.md "Continuous
+# deployment"). The defaults below match both current targets, so a trigger
+# needs no substitutions unless its target differs.
+#
+# Only the image changes: env vars (AUTHKIT_DOMAIN, MCP_RESOURCE_URL,
+# MCP_WORKOS_CLIENT_ID, ...), the GITHUB_TOKEN secret, and the runtime service
+# account stay as configured on the service. The service must already exist
+# (first-time setup still uses ./deploy.sh <target> deploy + redeploy), so a
+# trigger in a project that is not set up yet fails instead of creating a
+# service with placeholder auth.
+
+substitutions:
+  # Names match the ones Cloud Run's "Set up continuous deployment" wizard puts
+  # on the trigger, so a trigger it created can switch to this file unchanged.
+  _DEPLOY_REGION: europe-west1
+  _SERVICE_NAME: octocode-mcp
+  # Artifact Registry repository (created in RUNBOOK.md Phase 2).
+  _REPO: mcp
+  _IMAGE: ${_DEPLOY_REGION}-docker.pkg.dev/${PROJECT_ID}/${_REPO}/octocode-mcp-gateway
+
+options:
+  dynamic_substitutions: true
+  # Triggers can carry extra substitutions (_PLATFORM, _TRIGGER_ID, ...) that
+  # this file does not use; don't fail the build over them.
+  substitution_option: ALLOW_LOOSE
+  # Required when the trigger runs as a user-specified service account.
+  logging: CLOUD_LOGGING_ONLY
+
+steps:
+  - id: build
+    name: gcr.io/cloud-builders/docker
+    args:
+      - build
+      - --tag=${_IMAGE}:${COMMIT_SHA}
+      - --tag=${_IMAGE}:latest
+      - .
+
+  # supergateway only starts octocode-mcp when a session is initialized, so an
+  # image whose octocode-mcp crashes on import still passes Cloud Run's port
+  # check. Open a real MCP session against the built image before shipping it.
+  - id: smoke-test
+    name: gcr.io/cloud-builders/docker
+    entrypoint: bash
+    args:
+      - -c
+      - |
+        docker run -d --name smoke \
+          -e AUTHKIT_DOMAIN=https://example.invalid \
+          -e MCP_RESOURCE_URL=http://localhost \
+          -e GITHUB_TOKEN=smoke-test \
+          ${_IMAGE}:${COMMIT_SHA}
+        if ! docker exec -i smoke node --input-type=module - < scripts/smoke-test.mjs; then
+          echo "--- container logs ---"
+          docker logs smoke
+          exit 1
+        fi
+
+  # Push only the commit tag here. :latest (which ./deploy.sh push deploys) is
+  # pushed by the images: block below, i.e. only after the rollout succeeded.
+  - id: push
+    name: gcr.io/cloud-builders/docker
+    args: [push, "${_IMAGE}:${COMMIT_SHA}"]
+
+  - id: deploy
+    name: gcr.io/google.com/cloudsdktool/cloud-sdk:slim
+    entrypoint: gcloud
+    args:
+      - run
+      - services
+      - update
+      - ${_SERVICE_NAME}
+      - --region=${_DEPLOY_REGION}
+      - --image=${_IMAGE}:${COMMIT_SHA}
+      # Re-assert the single-instance invariants on every deploy: supergateway
+      # keeps MCP session state in memory, so a second instance breaks sessions.
+      - --session-affinity
+      - --min-instances=1
+      - --max-instances=1
+      - --timeout=3600
+      # Lets the Cloud Run console link each revision to its commit and build.
+      - --update-labels=managed-by=gcp-cloud-build-deploy,commit-sha=${COMMIT_SHA},gcb-build-id=${BUILD_ID}
+      - --quiet
+
+  # Serve the new revision even if traffic was pinned to an older one (e.g.
+  # during a rollback): a merge to main means "run this commit".
+  - id: route-traffic
+    name: gcr.io/google.com/cloudsdktool/cloud-sdk:slim
+    entrypoint: gcloud
+    args:
+      - run
+      - services
+      - update-traffic
+      - ${_SERVICE_NAME}
+      - --region=${_DEPLOY_REGION}
+      - --to-latest
+      - --quiet
+
+images:
+  - ${_IMAGE}:${COMMIT_SHA}
+  - ${_IMAGE}:latest
