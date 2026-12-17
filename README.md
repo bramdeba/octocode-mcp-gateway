@@ -92,8 +92,17 @@ Rebuilds the Docker image in Cloud Build and pushes it to the target's Artifact 
 ./deploy.sh wallyai build
 ```
 
-Run this after changing `server.js`, `package.json`, or `Dockerfile` — or to pick
-up a new `@octocodeai/mcp` version.
+Run this after changing `server.js`, `package.json`, `package-lock.json`, or `Dockerfile`.
+
+The image installs exactly the versions in `package-lock.json` (`npm ci`), so a
+rebuild alone no longer picks up a new `@octocodeai/mcp` version. To upgrade, change
+the version in `package.json`, run `npm install` to update the lockfile, check that
+the server starts, and commit both files before building.
+
+`@octocodeai/mcp` 18.0.1 accepts any 18.x `@octocodeai/octocode-tools-core`, but
+18.2.0+ removed an export it needs (`DEFAULT_TOOL_METADATA_GATEWAY`) and the server
+crashes on startup. The `overrides` entry in `package.json` pins it to 18.1.2;
+revisit it when you upgrade `@octocodeai/mcp`.
 
 ### `deploy`
 
