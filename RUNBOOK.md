@@ -382,8 +382,19 @@ The trigger runs `cloudbuild.yaml` at the repo root, which:
 5. only then tags it `$IMAGE:latest`, so `./deploy.sh push` never picks up an
    image that failed to roll out.
 
-If any step fails, nothing after it runs and the current revision keeps
-serving.
+If a step fails, the steps after it don't run. What is serving then depends
+on where it failed:
+
+- **Build, smoke test, or push failed:** nothing was deployed; the current
+  revision keeps serving.
+- **Deploy (`services update`) failed:** if the new revision never became
+  ready, traffic stays on the current one.
+- **Traffic routing or the final `:latest` push failed:** the service was
+  already updated, and Cloud Run does not roll that back. The new revision
+  may be serving (or receive no traffic, if traffic was pinned). Check
+  Cloud Run → `octocode-mcp` → **Revisions** to see which revision gets
+  traffic, then re-run the trigger or fix it by hand (see "Roll back" in
+  Phase 10).
 
 Env vars (`AUTHKIT_DOMAIN`, `MCP_RESOURCE_URL`, `MCP_WORKOS_CLIENT_ID`), the
 `GITHUB_TOKEN` secret, and the runtime service account are left as they are,
@@ -519,8 +530,9 @@ so a rebuild deploys exactly the locked versions and never picks up a newer
 3. Check that the server starts locally, then commit both files.
 
 Merge to `main` (code changes the same way): each target's trigger (Phase 9)
-builds and deploys it. Follow the build in Cloud Build → History; a failed
-build leaves the running revision untouched.
+builds and deploys it. Follow the build in Cloud Build → History. If it
+fails, check which step failed: a failure before the deploy step leaves the
+running revision untouched, but a failure after it may not (see Phase 9).
 
 Without a trigger, deploy by hand for each target you want updated:
 
