@@ -370,10 +370,20 @@ deploy the same commit.
 
 The trigger runs `cloudbuild.yaml` at the repo root, which:
 
-1. builds the `Dockerfile` and tags the image `:<commit-sha>` and `:latest`,
-2. pushes both tags to `$IMAGE` (this target's `mcp` repo), and
-3. runs `gcloud run services update` with only the new image (plus the
-   single-instance flags from Phase 5).
+1. builds the `Dockerfile`,
+2. runs `scripts/smoke-test.mjs` against the built image: it opens a real MCP
+   session and lists the tools, which catches an octocode-mcp that crashes on
+   startup (the Cloud Run port check alone does not, since supergateway only
+   starts octocode when a session begins),
+3. pushes the image to `$IMAGE:<commit-sha>` (this target's `mcp` repo),
+4. runs `gcloud run services update` with only the new image (plus the
+   single-instance flags from Phase 5), and sends all traffic to the new
+   revision, and
+5. only then tags it `$IMAGE:latest`, so `./deploy.sh push` never picks up an
+   image that failed to roll out.
+
+If any step fails, nothing after it runs and the current revision keeps
+serving.
 
 Env vars (`AUTHKIT_DOMAIN`, `MCP_RESOURCE_URL`, `MCP_WORKOS_CLIENT_ID`), the
 `GITHUB_TOKEN` secret, and the runtime service account are left as they are,
@@ -463,6 +473,21 @@ From now on, merging to `main` deploys to every target that has a trigger.
 `./deploy.sh <target> build` / `push` still work as a manual fallback (they
 deploy the `:latest` tag).
 
+To run the smoke test locally against an image:
+
+```bash
+docker build -t octocode-smoke .
+docker run -d --name smoke -e AUTHKIT_DOMAIN=https://example.invalid \
+  -e MCP_RESOURCE_URL=http://localhost -e GITHUB_TOKEN=smoke-test octocode-smoke
+docker exec -i smoke node --input-type=module - < scripts/smoke-test.mjs
+docker rm -f smoke
+```
+
+Known limitation: builds are not serialized. If two commits are merged in
+quick succession and the older one's build finishes last, it deploys over the
+newer one. Re-run the trigger on `main` to fix it (Cloud Build → Triggers →
+**Run**).
+
 ---
 
 ## Phase 10 — Operations
@@ -505,15 +530,29 @@ Without a trigger, deploy by hand for each target you want updated:
 
 ### Roll back
 
-Cloud Run → `octocode-mcp` → **Revisions** → route 100% of traffic to the
-previous revision, or redeploy an older image by commit:
+The durable fix is to **revert the bad commit on `main`**: the trigger rebuilds,
+deploys it, and moves `:latest` back to a good image.
+
+To stop the bleeding while that runs, send traffic to the previous revision
+(Cloud Run → `octocode-mcp` → **Revisions** → **Manage traffic**, or):
 
 ```bash
-gcloud run services update "$SERVICE" ${GCLOUD_ACCOUNT:+--account=$GCLOUD_ACCOUNT} \
-  --region="$REGION" --project="$PROJECT_ID" --image="$IMAGE:<commit-sha>"
+gcloud run services update-traffic "$SERVICE" ${GCLOUD_ACCOUNT:+--account=$GCLOUD_ACCOUNT} \
+  --region="$REGION" --project="$PROJECT_ID" --to-revisions=<previous-revision>=100
 ```
 
-The next push to `main` deploys again, so revert the bad commit too.
+This pins traffic to that revision. The next trigger run unpins it (it ends
+with `update-traffic --to-latest`). Without a trigger, unpin it yourself once
+a fixed image is deployed:
+
+```bash
+gcloud run services update-traffic "$SERVICE" ${GCLOUD_ACCOUNT:+--account=$GCLOUD_ACCOUNT} \
+  --region="$REGION" --project="$PROJECT_ID" --to-latest
+```
+
+Until the revert has gone through, don't run `./deploy.sh push` (for example
+during a PAT rotation): if the bad image was tagged `:latest`, `push` deploys
+it again.
 
 ### Logs
 

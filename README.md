@@ -85,9 +85,14 @@ to `main` deploys to every target (see [Continuous deployment](#continuous-deplo
 Each target project has a Cloud Build trigger linked to this GitHub repo. On
 every push to `main` it runs [`cloudbuild.yaml`](cloudbuild.yaml), which:
 
-1. builds the `Dockerfile` and tags the image with the commit SHA and `latest`,
-2. pushes it to the target's Artifact Registry repo (`mcp`), and
-3. updates the existing Cloud Run service to the new image.
+1. builds the `Dockerfile`,
+2. smoke-tests the image (`scripts/smoke-test.mjs` opens a real MCP session and
+   lists the tools, which catches an octocode-mcp that crashes on startup),
+3. pushes it to the target's Artifact Registry repo (`mcp`), tagged with the
+   commit SHA,
+4. updates the existing Cloud Run service to the new image and sends all
+   traffic to it, and
+5. only then tags the image `latest`.
 
 Only the image changes: env vars, the `GITHUB_TOKEN` secret, and the runtime
 service account stay as configured on the service, so per-target config never

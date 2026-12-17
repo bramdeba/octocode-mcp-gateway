@@ -24,7 +24,7 @@ options:
   dynamic_substitutions: true
   # Triggers can carry extra substitutions (_PLATFORM, _TRIGGER_ID, ...) that
   # this file does not use; don't fail the build over them.
-  substitution_option: ALLOW_LOSE
+  substitution_option: ALLOW_LOOSE
   # Required when the trigger runs as a user-specified service account.
   logging: CLOUD_LOGGING_ONLY
 
@@ -37,9 +37,31 @@ steps:
       - --tag=${_IMAGE}:latest
       - .
 
+  # supergateway only starts octocode-mcp when a session is initialized, so an
+  # image whose octocode-mcp crashes on import still passes Cloud Run's port
+  # check. Open a real MCP session against the built image before shipping it.
+  - id: smoke-test
+    name: gcr.io/cloud-builders/docker
+    entrypoint: bash
+    args:
+      - -c
+      - |
+        docker run -d --name smoke \
+          -e AUTHKIT_DOMAIN=https://example.invalid \
+          -e MCP_RESOURCE_URL=http://localhost \
+          -e GITHUB_TOKEN=smoke-test \
+          ${_IMAGE}:${COMMIT_SHA}
+        if ! docker exec -i smoke node --input-type=module - < scripts/smoke-test.mjs; then
+          echo "--- container logs ---"
+          docker logs smoke
+          exit 1
+        fi
+
+  # Push only the commit tag here. :latest (which ./deploy.sh push deploys) is
+  # pushed by the images: block below, i.e. only after the rollout succeeded.
   - id: push
     name: gcr.io/cloud-builders/docker
-    args: [push, --all-tags, "${_IMAGE}"]
+    args: [push, "${_IMAGE}:${COMMIT_SHA}"]
 
   - id: deploy
     name: gcr.io/google.com/cloudsdktool/cloud-sdk:slim
@@ -59,6 +81,20 @@ steps:
       - --timeout=3600
       # Lets the Cloud Run console link each revision to its commit and build.
       - --update-labels=managed-by=gcp-cloud-build-deploy,commit-sha=${COMMIT_SHA},gcb-build-id=${BUILD_ID}
+      - --quiet
+
+  # Serve the new revision even if traffic was pinned to an older one (e.g.
+  # during a rollback): a merge to main means "run this commit".
+  - id: route-traffic
+    name: gcr.io/google.com/cloudsdktool/cloud-sdk:slim
+    entrypoint: gcloud
+    args:
+      - run
+      - services
+      - update-traffic
+      - ${_SERVICE_NAME}
+      - --region=${_DEPLOY_REGION}
+      - --to-latest
       - --quiet
 
 images:
