@@ -219,7 +219,8 @@ Each target has its own registry, so build once per target:
 ```
 
 No local Docker needed — the build runs in Cloud Build. The image bundles the
-gateway, supergateway, and `@octocodeai/mcp` (`npm install` at build time).
+gateway, supergateway, and `@octocodeai/mcp`, installed with `npm ci` at the
+exact versions in the committed `package-lock.json`.
 
 ---
 
@@ -379,15 +380,20 @@ Revoke the old PAT on GitHub after confirming the new revision is serving.
 
 ### Update the octocode version (or gateway code)
 
-The Dockerfile installs `@octocodeai/mcp` at build time, so a rebuild picks up
-the newest version matching the range in `package.json`. Run for each target
-you want updated:
+The Dockerfile installs with `npm ci` from the committed `package-lock.json`,
+so a rebuild deploys exactly the locked versions and never picks up a newer
+`@octocodeai/mcp` by itself. To upgrade:
+
+1. Change the `@octocodeai/mcp` version in `package.json` (and revisit the
+   `overrides` pin on `@octocodeai/octocode-tools-core` — see README).
+2. Run `npm install` to update `package-lock.json`.
+3. Check that the server starts locally, then commit both files.
+
+Then rebuild and deploy for each target you want updated:
 
 ```bash
 ./deploy.sh "$TARGET" build && ./deploy.sh "$TARGET" push
 ```
-
-Pin an exact version in `package.json` if you prefer controlled upgrades.
 
 ### Logs
 

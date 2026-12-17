@@ -2,9 +2,11 @@ FROM node:22.23.5-slim AS builder
 
 WORKDIR /app
 
-# Install all dependencies (gateway + supergateway + @octocodeai/mcp as local deps)
-COPY package.json ./
-RUN npm install --omit=dev
+# Install exactly the versions in package-lock.json (gateway + supergateway +
+# @octocodeai/mcp as local deps). npm ci fails if the lockfile is out of date, so
+# a rebuild never silently picks up newer, possibly incompatible, dependencies.
+COPY package.json package-lock.json ./
+RUN npm ci --omit=dev
 
 FROM node:22.23.5-slim
 

@@ -8,10 +8,13 @@
     "start": "node server.js"
   },
   "dependencies": {
-    "@octocodeai/mcp": "^1.0.2",
+    "@octocodeai/mcp": "18.0.1",
     "express": "^4.19.2",
     "http-proxy-middleware": "^3.0.3",
     "jose": "^5.9.6",
     "supergateway": "^3.4.3"
+  },
+  "overrides": {
+    "@octocodeai/octocode-tools-core": "18.1.2"
   }
 }
