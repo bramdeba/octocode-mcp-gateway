@@ -3,3 +3,4 @@ node_modules
 .deploy.env
 .env*
 *.md
+cloudbuild.yaml
